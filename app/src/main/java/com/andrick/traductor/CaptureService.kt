@@ -22,6 +22,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.View
@@ -38,6 +42,7 @@ class CaptureService : Service() {
         const val ACTION_START = "start"
         const val ACTION_TRANSLATE = "translate"
         const val ACTION_STOP = "stop"
+        const val ACTION_MODE = "mode"
         const val CHANNEL = "traductor"
         const val NOTIF_ID = 1
         const val MAX_SIDE = 1800
@@ -72,30 +77,53 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_START -> start(intent)
             ACTION_TRANSLATE -> translateTapped()
+            ACTION_MODE -> cycleMode()
             ACTION_STOP -> shutdown()
         }
         return START_NOT_STICKY
     }
 
+    private fun currentMode(): Int =
+        getSharedPreferences("cfg", Context.MODE_PRIVATE)
+            .getInt("mode", Modes.NORMAL).coerceIn(0, Modes.keys.size - 1)
+
     private fun buildNotification(): Notification {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val tap = PendingIntent.getService(
             this, 0,
-            Intent(this, CaptureService::class.java).setAction(ACTION_TRANSLATE),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            Intent(this, CaptureService::class.java).setAction(ACTION_TRANSLATE), flags
         )
         val stop = PendingIntent.getService(
             this, 1,
-            Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            Intent(this, CaptureService::class.java).setAction(ACTION_STOP), flags
         )
+        val modePi = PendingIntent.getService(
+            this, 2,
+            Intent(this, CaptureService::class.java).setAction(ACTION_MODE), flags
+        )
+        val modeName = Strings.t(this, Modes.keys[currentMode()])
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("Traductor contextual")
-            .setContentText("Toca aquí para traducir la pantalla")
+            .setContentTitle(Strings.t(this, "notif_title"))
+            .setContentText(Strings.t(this, "notif_text"))
             .setContentIntent(tap)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stop)
+            .addAction(android.R.drawable.ic_menu_rotate, Strings.f(this, "notif_mode", modeName), modePi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, Strings.t(this, "notif_stop"), stop)
             .build()
+    }
+
+    /** Botón de la notificación: pasa al siguiente modo sin abrir la app. */
+    private fun cycleMode() {
+        if (display == null) {
+            shutdown()
+            return
+        }
+        val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+        val next = (currentMode() + 1) % Modes.keys.size
+        prefs.edit().putInt("mode", next).apply()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification())
     }
 
     private fun start(intent: Intent) {
@@ -191,7 +219,7 @@ class CaptureService : Service() {
     private fun capture() {
         val bmp: Bitmap? = synchronized(lock) { latest?.let { toBitmap(it) } }
         if (bmp == null) {
-            showOverlay("Todavía no hay captura. Mueve algo en pantalla y vuelve a intentarlo.")
+            showOverlay(Strings.t(this, "panel_no_capture"))
             return
         }
         val longest = maxOf(bmp.width, bmp.height)
@@ -205,18 +233,39 @@ class CaptureService : Service() {
 
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         val key = prefs.getString("key", "") ?: ""
-        val model = prefs.getString("model", "gemini-3.8-flash, gemini-2.5-flash-lite") ?: "gemini-3.8-flash, gemini-2.5-flash-lite"
-        val lang = prefs.getString("lang", "español") ?: "español"
+        val model = prefs.getString("model", "gemini-3.8-flash, gemini-2.5-flash-lite")
+            ?: "gemini-3.8-flash, gemini-2.5-flash-lite"
+        val target = (Langs.find(prefs.getString("lang", null)) ?: Langs.systemDefault()).english
+        val ignore = (prefs.getString("ignore", "") ?: "")
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val mode = currentMode()
+        val custom = prefs.getString(if (mode == Modes.CUSTOM) "prompt_custom" else "prompt_extra", "") ?: ""
 
-        showOverlay("Traduciendo…")
+        showOverlay(Strings.t(this, "panel_translating"))
         Thread {
             val result = try {
-                Gemini.translate(key, model, lang, jpeg)
+                Gemini.translate(this, key, model, target, ignore, mode, custom, jpeg)
             } catch (e: Exception) {
-                "Error de red: ${e.message}"
+                Strings.f(this, "err_net_generic", e.message ?: "")
             }
-            main.post { overlayText?.text = result }
+            main.post { overlayText?.text = render(result) }
         }.start()
+    }
+
+    /** Las líneas que empiezan con 💡 (explicaciones) salen más pequeñas y en azul claro. */
+    private fun render(text: String): CharSequence {
+        val sb = SpannableStringBuilder()
+        val lines = text.split("\n")
+        for ((i, line) in lines.withIndex()) {
+            val start = sb.length
+            sb.append(line)
+            if (line.trimStart().startsWith("\uD83D\uDCA1") && sb.length > start) {
+                sb.setSpan(ForegroundColorSpan(0xFF8AB4F8.toInt()), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.85f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (i < lines.size - 1) sb.append("\n")
+        }
+        return sb
     }
 
     private fun showOverlay(msg: String) {
@@ -232,7 +281,7 @@ class CaptureService : Service() {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(
             TextView(this).apply {
-                this.text = "Traducción"
+                this.text = Strings.f(this@CaptureService, "panel_title", Strings.t(this@CaptureService, Modes.keys[currentMode()]))
                 setTextColor(0xFF9AA0A6.toInt())
                 textSize = 13f
             },
